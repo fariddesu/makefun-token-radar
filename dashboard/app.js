@@ -103,21 +103,32 @@
     const c = DATA.counts;
     let farmN = 0, thinN = 0, skipN = 0;
     let bestWl = null;
+    let bestAll = null;
 
     for (let i = 0; i < enriched.length; i++) {
       const item = enriched[i];
       if (item.econ.verdict === 'FARM') farmN++;
       else if (item.econ.verdict === 'THIN') thinN++;
       else skipN++;
+      if (!bestAll || item.econ.nph > bestAll.econ.nph) bestAll = item;
       if (item.row.on_watchlist && (!bestWl || item.econ.nph > bestWl.econ.nph)) {
         bestWl = item;
       }
     }
 
+    const bestAllVal = bestAll ? fmtUsd(bestAll.econ.nph) + '/hr' : '—';
+    const bestAllSub = bestAll
+      ? '#' + bestAll.row.rank + ' ' + bestAll.row.name + ' · ' + bestAll.row.main_chain
+      : '—';
+
     const bestVal = bestWl ? fmtUsd(bestWl.econ.nph) + '/hr' : '—';
     const bestSub = bestWl
-      ? '#' + bestWl.row.rank + ' ' + bestWl.row.name + ' (' + bestWl.econ.verdict + ', ' + bestWl.row.main_chain + ')'
+      ? '#' + bestWl.row.rank + ' ' + bestWl.row.name + ' · ' + bestWl.row.main_chain
       : 'No watchlist rows';
+
+    const catNote = m.category_factor_used
+      ? 'Category factor enabled (LOO ×' + m.category_loo_with_factor.toFixed(2) + ' vs ×' + m.category_loo_base.toFixed(2) + ').'
+      : 'Category factor tested and rejected: LOO ×' + m.category_loo_with_factor.toFixed(2) + ' with it vs ×' + m.category_loo_base.toFixed(2) + ' without — the base curve generalises better.';
 
     return (
       '<section class="hero">' +
@@ -147,7 +158,12 @@
       '    <div class="kpi">' +
       '      <div class="kpi-label">Blind LOO Miss</div>' +
       '      <div class="kpi-val">×' + m.loo_blind.median_miss.toFixed(2) + '</div>' +
-      '      <div class="kpi-sub">' + m.loo_blind.within_3x_pct.toFixed(1) + '% ≤3× · 5-fold ×' + m.cv_5fold.median_miss.toFixed(2) + ' · time ×' + m.time_split.median_miss.toFixed(2) + '</div>' +
+      '      <div class="kpi-sub">' + m.loo_blind.within_3x_pct.toFixed(1) + '% ≤3× · 5f ×' + m.cv_5fold.median_miss.toFixed(2) + ' · ts ×' + m.time_split.median_miss.toFixed(2) + '</div>' +
+      '    </div>' +
+      '    <div class="kpi">' +
+      '      <div class="kpi-label">Best Overall $/hr</div>' +
+      '      <div class="kpi-val ' + (bestAll && bestAll.econ.nph > 0 ? 'farm' : '') + '">' + esc(bestAllVal) + '</div>' +
+      '      <div class="kpi-sub">' + esc(bestAllSub) + '</div>' +
       '    </div>' +
       '    <div class="kpi">' +
       '      <div class="kpi-label">Best Watchlist $/hr</div>' +
@@ -164,7 +180,7 @@
       '    <span class="formula-chip">log10(FDV) = ' + m.intercept.toFixed(3) + ' + ' + m.slope.toFixed(3) + '·log10(TVL)</span>' +
       '    <span class="strip-item">Comps: <strong>' + m.comps_clean + '</strong> clean / ' + m.comps_raw + '</span>' +
       '    <span class="strip-item">Blind P10–P90: <strong>' + m.blind_band_p10.toFixed(2) + '×–' + m.blind_band_p90.toFixed(2) + '×</strong></span>' +
-      '    <span class="strip-item">Implied = Curve × Growth(±30%) × Seasoning(0.80→1.00)</span>' +
+      '    <span class="strip-item">' + esc(catNote) + '</span>' +
       '    <span class="strip-item">Limits: DefiLlama records no token (not proof none exists); snapshot carries no launch dates.</span>' +
       '  </div>' +
       '</section>'
@@ -203,9 +219,32 @@
     );
   }
 
+  function wlTag(r, full) {
+    if (r.on_watchlist) return ' <span class="badge badge-wl">' + (full ? 'WATCHLIST' : 'WL') + '</span>';
+    if (r.tvl_usd >= DATA.floor_usd) {
+      return ' <span class="badge badge-offwl" title="TVL ≥ $50M with no token recorded, excluded from snapshot watchlist by DefiLlama parentProtocol rule">OFF-WL · PARENT</span>';
+    }
+    return '';
+  }
+
+  function nearestComps(tvlUsd, count) {
+    const logTvl = Math.log10(Math.max(1, tvlUsd));
+    return DATA.live_tokens
+      .filter(function (c) { return c.in_comps && c.mcap_usd > 0 && c.tvl_usd > 0; })
+      .map(function (c) { return { c: c, d: Math.abs(Math.log10(c.tvl_usd) - logTvl) }; })
+      .sort(function (a, b) { return a.d - b.d || a.c.slug.localeCompare(b.c.slug); })
+      .slice(0, count)
+      .map(function (x) { return x.c; });
+  }
+
   function renderDetail(item) {
     const r = item.row;
     const e = item.econ;
+
+    const defaultByNph = DATA.board
+      .slice()
+      .sort(function (a, b) { return b.net_per_hour - a.net_per_hour || a.rank - b.rank; });
+    const nphRank = defaultByNph.findIndex(function (x) { return x.slug === r.slug; }) + 1;
 
     const sensRows = CAPITALS.map(function (cap) {
       const cells = SHARES.map(function (sh) {
@@ -217,6 +256,18 @@
       return '<tr><td><strong>' + fmtUsd(cap) + '</strong></td>' + cells + '</tr>';
     }).join('');
 
+    const comps = nearestComps(r.tvl_usd, 5);
+    const compsRows = comps.map(function (c) {
+      return (
+        '<tr>' +
+        '  <td>' + esc(c.name) + (c.symbol ? ' <span class="mute mono">' + esc(c.symbol) + '</span>' : '') + '</td>' +
+        '  <td>' + fmtUsd(c.tvl_usd) + '</td>' +
+        '  <td>' + fmtUsd(c.mcap_usd) + '</td>' +
+        '  <td>' + (c.mcap_tvl_ratio != null ? c.mcap_tvl_ratio.toFixed(2) + '×' : '—') + '</td>' +
+        '</tr>'
+      );
+    }).join('');
+
     const stepsHtml = r.farm_steps.map(function (st) {
       return '<li>' + esc(st) + '</li>';
     }).join('');
@@ -225,8 +276,9 @@
       '<section class="detail-panel" id="detail-panel">' +
       '  <div class="detail-head">' +
       '    <div>' +
-      '      <h2>#' + r.rank + ' ' + esc(r.name) + ' ' + (r.on_watchlist ? '<span class="badge badge-wl">WATCHLIST</span> ' : '') + verdictBadge(e.verdict) + '</h2>' +
+      '      <h2>#' + r.rank + ' ' + esc(r.name) + wlTag(r, true) + ' ' + verdictBadge(e.verdict) + '</h2>' +
       '      <div class="dim">' + esc(r.category) + ' · Chains: ' + esc(r.chains.slice(0, 6).join(', ')) + (r.chains.length > 6 ? ' +' + (r.chains.length - 6) : '') + ' · Listed: ' + esc(r.listed_at || 'Unknown') + ' (' + fmtAge(r.age_days) + ') · Snapshot: ' + esc(DATA.as_of) + '</div>' +
+      '      <div class="why-rank">Why this rank: #' + r.rank + ' of ' + DATA.board.length + ' by Implied FDV (' + fmtUsd(r.implied_value_usd) + ') · #' + nphRank + ' of ' + DATA.board.length + ' by Net $/hr (' + fmtUsd(r.net_per_hour) + '/hr at default $1,000 / 10% airdrop)</div>' +
       '    </div>' +
       '    <button type="button" class="close-btn" id="btn-close-detail">Close Detail ×</button>' +
       '  </div>' +
@@ -236,7 +288,7 @@
       '      <div class="kv-list">' +
       '        <span class="k">Protocol TVL (7d change)</span><span class="v">' + fmtUsd(r.tvl_usd) + ' (' + fmtPct(r.change_7d, true) + ')</span>' +
       '        <span class="k">OLS Comps Curve FDV</span><span class="v">' + fmtUsd(r.curve_usd) + '</span>' +
-      '        <span class="k">2-Week Growth Factor (clamped ±30%, slope-read)</span><span class="v">×' + r.growth_mult.toFixed(3) + '</span>' +
+      '        <span class="k">2-Week Growth Factor (from 7d rate, clamped ±30%)</span><span class="v">×' + r.growth_mult.toFixed(3) + '</span>' +
       '        <span class="k">Age Seasoning (0.80 → 1.00 at 3y)</span><span class="v">×' + r.seasoning_mult.toFixed(3) + '</span>' +
       '        <span class="k">Implied Token Value</span><span class="v gold">' + fmtUsd(r.implied_value_usd) + '</span>' +
       '        <span class="k">Blind LOO Band (P10–P90, not symmetric fit)</span><span class="v">' + fmtUsd(r.band_low_usd) + ' – ' + fmtUsd(r.band_high_usd) + '</span>' +
@@ -258,17 +310,26 @@
       '    </div>' +
       '  </div>' +
       '  <div class="detail-grid">' +
-      '    <div class="card">' +
+      '    <div class="card card-plan">' +
       '      <h3>Concrete Farm Plan (' + r.farm_steps.length + ' Steps)</h3>' +
       '      <ol class="steps-list">' + stepsHtml + '</ol>' +
       '    </div>' +
-      '    <div class="card">' +
-      '      <h3>Sensitivity Matrix (Net Profit by Capital × Airdrop Share)</h3>' +
-      '      <table class="sens-table">' +
-      '        <thead><tr><th>Capital</th><th>5% Airdrop</th><th>10% Airdrop</th><th>20% Airdrop</th></tr></thead>' +
-      '        <tbody>' + sensRows + '</tbody>' +
-      '      </table>' +
-      '      <p class="dim" style="margin:10px 0 0;font-size:12px;">Net = (Capital / TVL) × Airdrop Share × Expected Value − T-Bill Opportunity Cost (4.5% APR over ' + r.hold_days + 'd) − Gas (' + fmtUsd(r.gas_usd) + '). FARM requires Net &gt; $0 and ≥ $10/hr.</p>' +
+      '    <div class="detail-stack">' +
+      '      <div class="card">' +
+      '        <h3>Sensitivity Matrix (Net Profit by Capital × Airdrop Share)</h3>' +
+      '        <table class="sens-table">' +
+      '          <thead><tr><th>Capital</th><th>5% Airdrop</th><th>10% Airdrop</th><th>20% Airdrop</th></tr></thead>' +
+      '          <tbody>' + sensRows + '</tbody>' +
+      '        </table>' +
+      '      </div>' +
+      '      <div class="card">' +
+      '        <h3>Cohort &amp; Comps Context (5 Nearest Live Comps by TVL)</h3>' +
+      '        <div class="dim" style="font-size:11.5px;margin-bottom:5px;">Cohort <strong style="color:var(--ink);">' + esc(r.category) + ' · ' + esc(r.age_bucket) + '</strong>: <strong style="color:var(--ink);">' + r.cohort_tokens + '/' + r.cohort_total + '</strong> already have a token → <strong style="color:var(--gold);">' + (r.launch_odds * 100).toFixed(1) + '%</strong> smoothed launch odds.</div>' +
+      '        <table class="comps-table">' +
+      '          <thead><tr><th>Live Comp</th><th>TVL</th><th>Actual FDV</th><th>FDV/TVL</th></tr></thead>' +
+      '          <tbody>' + compsRows + '</tbody>' +
+      '        </table>' +
+      '      </div>' +
       '    </div>' +
       '  </div>' +
       '</section>'
@@ -342,7 +403,7 @@
         '<tr class="clickable' + selCls + '" data-slug="' + esc(r.slug) + '">' +
         '  <td class="rank-num">#' + r.rank + '</td>' +
         '  <td>' +
-        '    <div class="proto-name">' + esc(r.name) + (r.on_watchlist ? ' <span class="badge badge-wl">WL</span>' : '') + '</div>' +
+        '    <div class="proto-name">' + esc(r.name) + wlTag(r, false) + '</div>' +
         '    <div class="proto-sub">' + esc(r.main_chain) + (r.chains.length > 1 ? ' +' + (r.chains.length - 1) : '') + ' · ' + r.hold_days + 'd hold · gas ' + fmtUsd(r.gas_usd) + '</div>' +
         '  </td>' +
         '  <td>' + esc(r.category) + '</td>' +
@@ -460,7 +521,7 @@
       '      <span class="k">Dropped: Version Listings</span><span class="v">' + m.comps_dropped.versioned + '</span>' +
       '      <span class="k">Dropped: Extreme MCAP/TVL (&gt;50× or &lt;1/500)</span><span class="v">' + m.comps_dropped.extreme_ratio + '</span>' +
       '      <span class="k">Clean Comps Used</span><span class="v gold">' + m.comps_clean + '</span>' +
-      '      <span class="k">Category Residual Factor Test</span><span class="v">' + (m.category_factor_used ? 'Enabled' : 'Rejected') + ' (LOO ×' + m.category_loo_base.toFixed(3) + ' vs ×' + m.category_loo_with_factor.toFixed(3) + ')</span>' +
+      '      <span class="k">Category Residual Factor Test</span><span class="v">' + (m.category_factor_used ? 'Enabled' : 'Category factor tested and rejected: LOO ×' + m.category_loo_with_factor.toFixed(2) + ' with it vs ×' + m.category_loo_base.toFixed(2) + ' without — the base curve generalises better.') + '</span>' +
       '    </div>' +
       '  </div>' +
       '  <div class="card">' +

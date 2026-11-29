@@ -329,50 +329,50 @@ function categoryActions(category: string, name: string, chain: string): { main:
   const cat = category.toLowerCase();
   if (cat.includes('dex') || cat.includes('amm')) {
     return {
-      main: `Execute two spot swaps and provide concentrated liquidity on ${name} (${chain}) in a major blue-chip pool`,
-      second: `Open a second smaller LP position or place a limit order on a secondary ${name} pair to broaden activity`,
-      weekly: `Rebalance your ${name} LP range or run one qualifying swap on ${chain}`,
+      main: `Execute spot swaps and place resting limit orders in ${name}'s main markets on ${chain}; provide liquidity only where the venue offers pools`,
+      second: `Complete a second distinct ${name} market action (a secondary trading pair or pool deposit where supported) on ${chain}`,
+      weekly: `Execute one qualifying swap, limit order, or liquidity adjustment on ${name} (${chain})`,
     };
   }
   if (cat.includes('lending') || cat.includes('cdp') || cat.includes('credit')) {
     return {
-      main: `Supply blue-chip collateral to ${name} on ${chain} and borrow a conservative 35% LTV stablecoin position`,
-      second: `Deposit the borrowed stablecoin into a secondary ${name} market or repay and re-borrow once to log two distinct actions`,
-      weekly: `Adjust collateral health or claim accrued interest and repay a small tranche on ${name}`,
+      main: `Supply eligible blue-chip collateral to ${name} on ${chain} and borrow or mint at a conservative 35% LTV where borrowing is supported`,
+      second: `Interact with a second ${name} market or repay and re-draw a small tranche to log two distinct protocol actions`,
+      weekly: `Check collateral health factor and execute one qualifying supply, repay, or claim action on ${name}`,
     };
   }
   if (cat.includes('deriv') || cat.includes('perp') || cat.includes('option') || cat.includes('prediction')) {
     return {
-      main: `Deposit margin into ${name} on ${chain} and open a delta-neutral or low-leverage perpetual/market position`,
-      second: `Place a maker limit order and close a small hedged position on a second ${name} market to earn maker volume`,
-      weekly: `Log one hedged maker trade or liquidity vault rebalance on ${name} (${chain})`,
+      main: `Deposit collateral into ${name} on ${chain} and open a small hedged or low-risk position in a liquid primary market`,
+      second: `Place a resting limit order or take a small position in a second distinct ${name} market to broaden activity`,
+      weekly: `Log one qualifying trade, limit order, or vault interaction on ${name} (${chain})`,
     };
   }
   if (cat.includes('risk curator') || cat.includes('yield') || cat.includes('allocator') || cat.includes('basis') || cat.includes('farm')) {
     return {
-      main: `Deposit stablecoins or ETH into ${name}'s flagship curated vault on ${chain}`,
-      second: `Split 20% of your allocation into a second ${name} strategy vault or wrap the receipt token on ${chain}`,
-      weekly: `Compound vault rewards or verify receipt-token balance with a small top-up on ${name}`,
+      main: `Deposit stablecoins or major blue-chip assets into ${name}'s primary audited vault or strategy on ${chain}`,
+      second: `Allocate a smaller tranche to a second ${name} vault or supported DeFi integration on ${chain} where available`,
+      weekly: `Verify accrual and execute one qualifying top-up, compound, or balance interaction on ${name}`,
     };
   }
   if (cat.includes('rwa') || cat.includes('stable') || cat.includes('payment')) {
     return {
-      main: `Mint or deposit into ${name}'s yield-bearing asset on ${chain} after completing any required allowlist check`,
-      second: `Deploy a portion of the ${name} asset as collateral or liquidity in an integrated ${chain} pool`,
-      weekly: `Verify accrual and execute one small transfer or pool interaction with your ${name} balance`,
+      main: `Mint or deposit into ${name}'s primary asset or pool on ${chain} after completing any required allowlist check`,
+      second: `Use a small portion of your ${name} balance in a second supported ${chain} pool or transfer flow where available`,
+      weekly: `Verify yield accrual and execute one qualifying balance or pool interaction with ${name}`,
     };
   }
   if (cat.includes('restak') || cat.includes('stak') || cat.includes('liquid')) {
     return {
-      main: `Deposit eligible collateral into ${name} on ${chain} and delegate to an active operator set`,
-      second: `Route 20% of the ${name} receipt token into a secondary DeFi integration on ${chain}`,
-      weekly: `Check operator uptime and execute one qualifying delegation or reward-claim check on ${name}`,
+      main: `Deposit eligible collateral into ${name} on ${chain} and delegate or stake through the protocol's main contract`,
+      second: `Route a small portion of your ${name} receipt position into a second supported ${chain} integration where available`,
+      weekly: `Review operator or validator status and log one qualifying delegation or reward check on ${name}`,
     };
   }
   return {
     main: `Deposit capital into ${name}'s primary ${category} contract on ${chain}`,
-    second: `Complete a second distinct ${name} interaction (secondary pool, governance vote, or receipt-token deposit) on ${chain}`,
-    weekly: `Perform one qualifying on-chain interaction on ${name} (${chain}) to keep wallet activity streak alive`,
+    second: `Complete a second distinct ${name} action (secondary market, vault, or governance flow where supported) on ${chain}`,
+    weekly: `Perform one qualifying on-chain interaction on ${name} (${chain}) to maintain an active wallet streak`,
   };
 }
 
