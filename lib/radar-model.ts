@@ -1,0 +1,881 @@
+// Token Launch Radar — Data-Driven Valuation Model, Cohort Odds, and Farm Planner
+// Pure Node 22 erasable TypeScript, zero external dependencies, 100% deterministic.
+
+export interface SnapshotProtocol {
+  slug: string;
+  name: string;
+  category: string | null;
+  chains: string[];
+  tvl_usd: number;
+  change_7d: number | null;
+  mcap_usd: number | null;
+  listed_at: string | null;
+  gecko_id: string | null;
+  symbol: string | null;
+}
+
+export interface Snapshot {
+  as_of: string;
+  source: string;
+  floor_usd: number;
+  protocols: SnapshotProtocol[];
+  watchlist: string[];
+}
+
+export interface ValidationMetric {
+  n: number;
+  median_miss: number;
+  within_3x_pct: number;
+  within_2x_pct: number;
+}
+
+export interface TimeSplitMetric extends ValidationMetric {
+  cutoff: string;
+  train_n: number;
+}
+
+export interface ModelSummary {
+  comps_raw: number;
+  comps_clean: number;
+  comps_dropped: {
+    bridges: number;
+    cex: number;
+    versioned: number;
+    extreme_ratio: number;
+  };
+  intercept: number;
+  slope: number;
+  r2: number;
+  category_factor_used: boolean;
+  category_loo_base: number;
+  category_loo_with_factor: number;
+  cv_5fold: ValidationMetric;
+  loo_blind: ValidationMetric;
+  time_split: TimeSplitMetric;
+  blind_band_p10: number;
+  blind_band_p90: number;
+  tbill_apr: number;
+  default_capital_usd: number;
+  default_airdrop_share: number;
+}
+
+export interface BoardRow {
+  rank: number;
+  slug: string;
+  name: string;
+  category: string;
+  chains: string[];
+  main_chain: string;
+  tvl_usd: number;
+  change_7d: number | null;
+  listed_at: string | null;
+  age_days: number | null;
+  age_bucket: string;
+  on_watchlist: boolean;
+  curve_usd: number;
+  growth_mult: number;
+  seasoning_mult: number;
+  implied_value_usd: number;
+  launch_odds: number;
+  cohort_tokens: number;
+  cohort_total: number;
+  expected_value_usd: number;
+  band_low_usd: number;
+  band_high_usd: number;
+  rec_capital_usd: number;
+  gas_per_tx_usd: number;
+  tx_count: number;
+  gas_usd: number;
+  hold_days: number;
+  effort_hours: number;
+  gross_airdrop_usd: number;
+  tbill_cost_usd: number;
+  net_usd: number;
+  net_per_hour: number;
+  verdict: 'FARM' | 'THIN' | 'SKIP';
+  breakeven_usd: number | null;
+  breakeven_line: string;
+  farm_steps: string[];
+}
+
+export interface LiveTokenRow {
+  slug: string;
+  name: string;
+  symbol: string | null;
+  category: string;
+  main_chain: string;
+  tvl_usd: number;
+  mcap_usd: number | null;
+  mcap_tvl_ratio: number | null;
+  listed_at: string | null;
+  in_comps: boolean;
+  curve_implied_usd: number;
+  vs_curve_mult: number | null;
+}
+
+export interface SetAsideRow {
+  slug: string;
+  name: string;
+  category: string;
+  main_chain: string;
+  tvl_usd: number;
+  reason: string;
+}
+
+export interface RadarPayload {
+  as_of: string;
+  source: string;
+  floor_usd: number;
+  counts: {
+    total_protocols: number;
+    watchlist_total: number;
+    watchlist_covered: number;
+    board_rows: number;
+    early_rows: number;
+    live_tokens: number;
+    set_aside: number;
+    verdict_farm: number;
+    verdict_thin: number;
+    verdict_skip: number;
+  };
+  model: ModelSummary;
+  best_watchlist_nph: {
+    slug: string;
+    name: string;
+    rank: number;
+    net_per_hour: number;
+    net_usd: number;
+    verdict: string;
+    main_chain: string;
+  } | null;
+  categories: string[];
+  chains: string[];
+  board: BoardRow[];
+  live_tokens: LiveTokenRow[];
+  set_aside: SetAsideRow[];
+}
+
+const VERSION_RE = /\s(V\d+(\.\d+)?|v\d+(\.\d+)?|\d+\.\d+)$/;
+const WRAPPED_RE = /\b(wrapped|staked|staking)\b/i;
+const EXCHANGE_RE = /^(Binance|Coinbase|Bybit|Kraken|Bitget|OKX|Bitfinex|Gemini)\b/i;
+const BRIDGE_CATS = new Set(['Bridge', 'Canonical Bridge']);
+const EXCL_BOARD_CATS = new Set([
+  'Bridge',
+  'Canonical Bridge',
+  'Liquid Staking',
+  'Liquid Restaking',
+  'Restaked BTC',
+  'CEX',
+]);
+
+const TBILL_APR = 0.045;
+const DEFAULT_CAPITAL = 1000;
+const DEFAULT_SHARE = 0.1;
+const FARM_NPH_THRESHOLD = 10;
+
+function clamp(v: number, lo: number, hi: number): number {
+  return v < lo ? lo : v > hi ? hi : v;
+}
+
+function roundTo(v: number, digits: number): number {
+  const f = 10 ** digits;
+  return Math.round(v * f) / f;
+}
+
+function parseUtcDays(isoDate: string): number {
+  const ms = Date.parse(`${isoDate}T00:00:00Z`);
+  return Math.floor(ms / 86_400_000);
+}
+
+function ageBucket(ageDays: number | null): string {
+  if (ageDays === null) return 'unknown';
+  if (ageDays < 365) return '<1y';
+  if (ageDays < 730) return '1-2y';
+  if (ageDays < 1095) return '2-3y';
+  return '3y+';
+}
+
+export function parseSnapshot(raw: string): Snapshot {
+  const parsed = JSON.parse(raw) as Snapshot;
+  if (!parsed || typeof parsed.as_of !== 'string' || !Array.isArray(parsed.protocols) || !Array.isArray(parsed.watchlist)) {
+    throw new Error('Invalid snapshot.json structure');
+  }
+  return parsed;
+}
+
+function fitOLS(pts: readonly { x: number; y: number }[]): { intercept: number; slope: number; r2: number } {
+  const n = pts.length;
+  if (n < 2) throw new Error(`Not enough comps to fit OLS (${n})`);
+  let sx = 0;
+  let sy = 0;
+  let sxx = 0;
+  let sxy = 0;
+  for (const p of pts) {
+    sx += p.x;
+    sy += p.y;
+    sxx += p.x * p.x;
+    sxy += p.x * p.y;
+  }
+  const mx = sx / n;
+  const my = sy / n;
+  const denom = sxx - n * mx * mx;
+  const slope = denom === 0 ? 0 : (sxy - n * mx * my) / denom;
+  const intercept = my - slope * mx;
+  let ssRes = 0;
+  let ssTot = 0;
+  for (const p of pts) {
+    const yh = intercept + slope * p.x;
+    ssRes += (p.y - yh) ** 2;
+    ssTot += (p.y - my) ** 2;
+  }
+  const r2 = ssTot === 0 ? 0 : 1 - ssRes / ssTot;
+  return { intercept, slope, r2 };
+}
+
+function computeMissStats(misses: readonly number[]): ValidationMetric {
+  const s = [...misses].sort((a, b) => a - b);
+  const n = s.length;
+  const mid = Math.floor(n / 2);
+  const med = n === 0 ? 0 : n % 2 === 1 ? s[mid]! : (s[mid - 1]! + s[mid]!) / 2;
+  const w3 = n === 0 ? 0 : (s.filter((m) => m <= 3).length / n) * 100;
+  const w2 = n === 0 ? 0 : (s.filter((m) => m <= 2).length / n) * 100;
+  return {
+    n,
+    median_miss: roundTo(med, 3),
+    within_3x_pct: roundTo(w3, 1),
+    within_2x_pct: roundTo(w2, 1),
+  };
+}
+
+function quantile(sorted: readonly number[], q: number): number {
+  if (sorted.length === 0) return 1;
+  const idx = clamp(Math.floor(sorted.length * q), 0, sorted.length - 1);
+  return sorted[idx]!;
+}
+
+function chainGasPerTx(chain: string): number {
+  const c = chain.toLowerCase();
+  if (c === 'ethereum') return 5.5;
+  if (c === 'bitcoin' || c === 'rootstock' || c === 'stacks' || c === 'babylon genesis' || c === 'bob') return 2.2;
+  if (
+    c === 'solana' ||
+    c === 'sui' ||
+    c === 'aptos' ||
+    c === 'ton' ||
+    c === 'near' ||
+    c === 'stellar' ||
+    c === 'algorand' ||
+    c === 'tron' ||
+    c === 'sei' ||
+    c === 'injective' ||
+    c === 'hyperliquid l1' ||
+    c === 'starknet' ||
+    c === 'movement'
+  ) {
+    return 0.03;
+  }
+  if (
+    c === 'arbitrum' ||
+    c === 'base' ||
+    c === 'optimism' ||
+    c === 'polygon' ||
+    c === 'bsc' ||
+    c === 'avalanche' ||
+    c === 'gnosis' ||
+    c === 'linea' ||
+    c === 'scroll' ||
+    c === 'mantle' ||
+    c === 'blast' ||
+    c === 'mode' ||
+    c === 'berachain' ||
+    c === 'sonic' ||
+    c === 'unichain' ||
+    c === 'ink' ||
+    c === 'katana' ||
+    c === 'flare' ||
+    c === 'plume mainnet' ||
+    c === 'monad' ||
+    c === 'plasma' ||
+    c === 'core'
+  ) {
+    return 0.18;
+  }
+  return 0.65;
+}
+
+function recommendedCapital(tvlUsd: number): number {
+  if (tvlUsd >= 500_000_000) return 5000;
+  if (tvlUsd >= 150_000_000) return 2500;
+  if (tvlUsd >= 25_000_000) return 1000;
+  return 500;
+}
+
+function holdDaysByAge(ageDays: number | null): number {
+  if (ageDays === null) return 45;
+  if (ageDays >= 730) return 30;
+  if (ageDays >= 365) return 45;
+  return 60;
+}
+
+function fmtUsdShort(n: number): string {
+  if (n >= 1_000_000_000) return `$${(n / 1_000_000_000).toFixed(2)}B`;
+  if (n >= 1_000_000) return `$${(n / 1_000_000).toFixed(1)}M`;
+  if (n >= 1_000) return `$${Math.round(n).toLocaleString('en-US')}`;
+  if (n >= 10) return `$${n.toFixed(0)}`;
+  return `$${n.toFixed(2)}`;
+}
+
+function categoryActions(category: string, name: string, chain: string): { main: string; second: string; weekly: string } {
+  const cat = category.toLowerCase();
+  if (cat.includes('dex') || cat.includes('amm')) {
+    return {
+      main: `Execute two spot swaps and provide concentrated liquidity on ${name} (${chain}) in a major blue-chip pool`,
+      second: `Open a second smaller LP position or place a limit order on a secondary ${name} pair to broaden activity`,
+      weekly: `Rebalance your ${name} LP range or run one qualifying swap on ${chain}`,
+    };
+  }
+  if (cat.includes('lending') || cat.includes('cdp') || cat.includes('credit')) {
+    return {
+      main: `Supply blue-chip collateral to ${name} on ${chain} and borrow a conservative 35% LTV stablecoin position`,
+      second: `Deposit the borrowed stablecoin into a secondary ${name} market or repay and re-borrow once to log two distinct actions`,
+      weekly: `Adjust collateral health or claim accrued interest and repay a small tranche on ${name}`,
+    };
+  }
+  if (cat.includes('deriv') || cat.includes('perp') || cat.includes('option') || cat.includes('prediction')) {
+    return {
+      main: `Deposit margin into ${name} on ${chain} and open a delta-neutral or low-leverage perpetual/market position`,
+      second: `Place a maker limit order and close a small hedged position on a second ${name} market to earn maker volume`,
+      weekly: `Log one hedged maker trade or liquidity vault rebalance on ${name} (${chain})`,
+    };
+  }
+  if (cat.includes('risk curator') || cat.includes('yield') || cat.includes('allocator') || cat.includes('basis') || cat.includes('farm')) {
+    return {
+      main: `Deposit stablecoins or ETH into ${name}'s flagship curated vault on ${chain}`,
+      second: `Split 20% of your allocation into a second ${name} strategy vault or wrap the receipt token on ${chain}`,
+      weekly: `Compound vault rewards or verify receipt-token balance with a small top-up on ${name}`,
+    };
+  }
+  if (cat.includes('rwa') || cat.includes('stable') || cat.includes('payment')) {
+    return {
+      main: `Mint or deposit into ${name}'s yield-bearing asset on ${chain} after completing any required allowlist check`,
+      second: `Deploy a portion of the ${name} asset as collateral or liquidity in an integrated ${chain} pool`,
+      weekly: `Verify accrual and execute one small transfer or pool interaction with your ${name} balance`,
+    };
+  }
+  if (cat.includes('restak') || cat.includes('stak') || cat.includes('liquid')) {
+    return {
+      main: `Deposit eligible collateral into ${name} on ${chain} and delegate to an active operator set`,
+      second: `Route 20% of the ${name} receipt token into a secondary DeFi integration on ${chain}`,
+      weekly: `Check operator uptime and execute one qualifying delegation or reward-claim check on ${name}`,
+    };
+  }
+  return {
+    main: `Deposit capital into ${name}'s primary ${category} contract on ${chain}`,
+    second: `Complete a second distinct ${name} interaction (secondary pool, governance vote, or receipt-token deposit) on ${chain}`,
+    weekly: `Perform one qualifying on-chain interaction on ${name} (${chain}) to keep wallet activity streak alive`,
+  };
+}
+
+export function evaluateEconomics(
+  expectedUsd: number,
+  tvlUsd: number,
+  capitalUsd: number,
+  airdropShare: number,
+  gasUsd: number,
+  holdDays: number,
+  effortHours: number,
+): {
+  gross_airdrop_usd: number;
+  tbill_cost_usd: number;
+  net_usd: number;
+  net_per_hour: number;
+  verdict: 'FARM' | 'THIN' | 'SKIP';
+  breakeven_usd: number | null;
+  breakeven_line: string;
+} {
+  const airdropYield = tvlUsd > 0 ? (airdropShare * expectedUsd) / tvlUsd : 0;
+  const tbillYield = TBILL_APR * (holdDays / 365);
+  const grossAirdrop = capitalUsd * airdropYield;
+  const tbillCost = capitalUsd * tbillYield;
+  const netUsd = grossAirdrop - tbillCost - gasUsd;
+  const netPerHour = effortHours > 0 ? netUsd / effortHours : 0;
+  const spread = airdropYield - tbillYield;
+
+  let verdict: 'FARM' | 'THIN' | 'SKIP';
+  let breakevenUsd: number | null = null;
+  let breakevenLine: string;
+
+  if (spread <= 0) {
+    verdict = 'SKIP';
+    breakevenUsd = null;
+    breakevenLine = 'never beats a T-bill';
+  } else if (netUsd <= 0) {
+    verdict = 'SKIP';
+    breakevenUsd = Math.ceil(gasUsd / spread);
+    breakevenLine = `pays from ${fmtUsdShort(breakevenUsd)}`;
+  } else if (netPerHour < FARM_NPH_THRESHOLD) {
+    verdict = 'THIN';
+    breakevenUsd = Math.ceil((FARM_NPH_THRESHOLD * effortHours + gasUsd) / spread);
+    breakevenLine = `pays $10/hr from ${fmtUsdShort(breakevenUsd)}`;
+  } else {
+    verdict = 'FARM';
+    breakevenUsd = Math.ceil(gasUsd / spread);
+    breakevenLine = `beats T-bill from ${fmtUsdShort(breakevenUsd)}`;
+  }
+
+  return {
+    gross_airdrop_usd: roundTo(grossAirdrop, 2),
+    tbill_cost_usd: roundTo(tbillCost, 2),
+    net_usd: roundTo(netUsd, 2),
+    net_per_hour: roundTo(netPerHour, 2),
+    verdict,
+    breakeven_usd: breakevenUsd,
+    breakeven_line: breakevenLine,
+  };
+}
+
+function buildFarmSteps(
+  p: SnapshotProtocol,
+  mainChain: string,
+  category: string,
+  recCapital: number,
+  gasPerTx: number,
+  holdDays: number,
+): { steps: string[]; txCount: number; gasUsd: number; effortHours: number } {
+  const weeks = Math.max(4, Math.round(holdDays / 7));
+  const acts = categoryActions(category, p.name, mainChain);
+  const mainGas = roundTo(gasPerTx * 2, 2);
+  const secondGas = roundTo(gasPerTx * 2, 2);
+  const weeklyGas = roundTo(gasPerTx * weeks, 2);
+  const claimGas = roundTo(gasPerTx * 2, 2);
+  const txCount = 2 + 2 + weeks + 2;
+  const totalGas = roundTo(mainGas + secondGas + weeklyGas + claimGas, 2);
+  const totalMinutes = 10 + 15 + 10 + weeks * 5 + 10 + weeks * 3;
+  const effortHours = roundTo(totalMinutes / 60, 2);
+
+  const steps: string[] = [
+    `Create a fresh dedicated wallet for ${p.name} on ${mainChain} and back up the seed phrase offline on paper (cost: $0, time: 10 min).`,
+    `${acts.main}; target ${fmtUsdShort(recCapital)} sized to ${fmtUsdShort(p.tvl_usd)} TVL (capital: ${fmtUsdShort(recCapital)}, gas: ~${fmtUsdShort(mainGas)}, time: 15 min).`,
+    `${acts.second} so your address does not look like single-tx sybil activity (gas: ~${fmtUsdShort(secondGas)}, time: 10 min).`,
+    `Run one qualifying action per week for ${weeks} weeks: ${acts.weekly} (gas: ~${fmtUsdShort(weeklyGas)} total, time: 5 min/wk).`,
+    `Hold the position for ${holdDays} days (sized to protocol age) without full early withdrawal so snapshot loyalty multipliers accrue (extra gas: $0, time: ${holdDays} days).`,
+    `Check ${p.name}'s official points or announcements page and claim only from links the protocol itself publishes — never pay a fee to claim (gas: ~${fmtUsdShort(claimGas)} at claim, time: 10 min).`,
+    `Maintain a farm log recording wallet address, deposit/exit dates, tx hashes, and total ~${fmtUsdShort(totalGas)} gas spent for PnL and tax tracking (cost: $0, time: 3 min/wk).`,
+  ];
+
+  return { steps, txCount, gasUsd: totalGas, effortHours };
+}
+
+function classifySetAside(p: SnapshotProtocol): string | null {
+  const cat = p.category ?? 'Unknown';
+  if (cat === 'CEX') return 'Centralized exchange (CEX) — not a decentralized protocol launch';
+  if (cat === 'Bridge' || cat === 'Canonical Bridge') return `${cat} — bridge TVL reflects locked assets, not standalone protocol equity`;
+  if (cat === 'Liquid Staking' || cat === 'Liquid Restaking' || cat === 'Restaked BTC') {
+    return `${cat} — wrapped/staked derivative of an already-trading base asset`;
+  }
+  if (VERSION_RE.test(p.name)) return 'Versioned pool listing — inherits parent protocol token rather than launching a new token';
+  if (WRAPPED_RE.test(p.name)) return 'Wrapped or staked product of an existing traded asset';
+  if (EXCHANGE_RE.test(p.name)) return 'Exchange-branded custody or staking product';
+  return null;
+}
+
+export function buildRadar(snapshot: Snapshot): { board: BoardRow[]; radar: RadarPayload } {
+  const asOfDays = parseUtcDays(snapshot.as_of);
+  const watchlistSet = new Set(snapshot.watchlist);
+  const hasToken = (p: SnapshotProtocol): boolean => p.gecko_id !== null || p.symbol !== null;
+
+  // 1. Clean Comps Universe
+  const rawComps = snapshot.protocols.filter((p) => hasToken(p) && p.mcap_usd !== null && p.mcap_usd > 0 && p.tvl_usd > 0);
+  const dropped = { bridges: 0, cex: 0, versioned: 0, extreme_ratio: 0 };
+  const cleanComps: SnapshotProtocol[] = [];
+  const cleanCompSlugs = new Set<string>();
+
+  for (const p of rawComps) {
+    if (p.category !== null && BRIDGE_CATS.has(p.category)) {
+      dropped.bridges++;
+      continue;
+    }
+    if (p.category === 'CEX') {
+      dropped.cex++;
+      continue;
+    }
+    if (VERSION_RE.test(p.name)) {
+      dropped.versioned++;
+      continue;
+    }
+    const ratio = p.mcap_usd! / p.tvl_usd;
+    if (ratio > 50 || ratio < 1 / 500) {
+      dropped.extreme_ratio++;
+      continue;
+    }
+    cleanComps.push(p);
+    cleanCompSlugs.add(p.slug);
+  }
+
+  cleanComps.sort((a, b) => a.slug.localeCompare(b.slug));
+  const compPts = cleanComps.map((p) => ({
+    p,
+    x: Math.log10(p.tvl_usd),
+    y: Math.log10(p.mcap_usd!),
+  }));
+
+  // 2. Fit Full OLS Curve
+  const fullFit = fitOLS(compPts);
+
+  // 3. Out-of-Sample Validations: Leave-One-Out (Blind), 5-Fold, Time-Split
+  const looMisses: number[] = [];
+  const looSignedRatios: number[] = [];
+  const looCatMisses: number[] = [];
+
+  for (let i = 0; i < compPts.length; i++) {
+    const train = compPts.filter((_, j) => j !== i);
+    const { intercept, slope } = fitOLS(train);
+    const pt = compPts[i]!;
+    const predBase = 10 ** (intercept + slope * pt.x);
+    const actual = pt.p.mcap_usd!;
+    looMisses.push(Math.max(predBase / actual, actual / predBase));
+    looSignedRatios.push(actual / predBase);
+
+    // Test shrunk category residual factor out-of-sample
+    const catRes = new Map<string, number[]>();
+    for (const tr of train) {
+      const c = tr.p.category ?? 'Other';
+      const r = tr.y - (intercept + slope * tr.x);
+      const arr = catRes.get(c);
+      if (arr) arr.push(r);
+      else catRes.set(c, [r]);
+    }
+    const targetCat = pt.p.category ?? 'Other';
+    const rs = catRes.get(targetCat) ?? [];
+    const catAdj = rs.length >= 5 ? rs.reduce((a, b) => a + b, 0) / (rs.length + 5) : 0;
+    const predCat = 10 ** (intercept + slope * pt.x + catAdj);
+    looCatMisses.push(Math.max(predCat / actual, actual / predCat));
+  }
+
+  const looStats = computeMissStats(looMisses);
+  const looCatStats = computeMissStats(looCatMisses);
+  const useCatFactor = looCatStats.median_miss < looStats.median_miss - 0.02;
+
+  looSignedRatios.sort((a, b) => a - b);
+  const p10 = roundTo(quantile(looSignedRatios, 0.1), 3);
+  const p90 = roundTo(quantile(looSignedRatios, 0.9), 3);
+
+  // 5-Fold CV (deterministic modulo over slug-sorted cleanComps)
+  const kfoldMisses: number[] = [];
+  for (let k = 0; k < 5; k++) {
+    const train = compPts.filter((_, i) => i % 5 !== k);
+    const test = compPts.filter((_, i) => i % 5 === k);
+    const { intercept, slope } = fitOLS(train);
+    for (const pt of test) {
+      const pred = 10 ** (intercept + slope * pt.x);
+      const actual = pt.p.mcap_usd!;
+      kfoldMisses.push(Math.max(pred / actual, actual / pred));
+    }
+  }
+  const cv5Stats = computeMissStats(kfoldMisses);
+
+  // Time-Split CV (train listed_at < 2025-01-01, test >= 2025-01-01)
+  const cutoff = '2025-01-01';
+  const datedPts = compPts.filter((pt) => pt.p.listed_at !== null);
+  const timeTrain = datedPts.filter((pt) => pt.p.listed_at! < cutoff);
+  const timeTest = datedPts.filter((pt) => pt.p.listed_at! >= cutoff);
+  const timeFit = fitOLS(timeTrain);
+  const timeMisses = timeTest.map((pt) => {
+    const pred = 10 ** (timeFit.intercept + timeFit.slope * pt.x);
+    const actual = pt.p.mcap_usd!;
+    return Math.max(pred / actual, actual / pred);
+  });
+  const timeStats: TimeSplitMetric = {
+    ...computeMissStats(timeMisses),
+    cutoff,
+    train_n: timeTrain.length,
+  };
+
+  // Optional category adjustments (only computed if LOO proved it helps)
+  const catAdjustments = new Map<string, number>();
+  if (useCatFactor) {
+    const catRes = new Map<string, number[]>();
+    for (const pt of compPts) {
+      const c = pt.p.category ?? 'Other';
+      const r = pt.y - (fullFit.intercept + fullFit.slope * pt.x);
+      const arr = catRes.get(c);
+      if (arr) arr.push(r);
+      else catRes.set(c, [r]);
+    }
+    for (const [c, rs] of catRes.entries()) {
+      if (rs.length >= 5) {
+        catAdjustments.set(c, rs.reduce((a, b) => a + b, 0) / (rs.length + 5));
+      }
+    }
+  }
+
+  // 4. Empirical Cohort Launch Odds (Category x Age Bucket, excluding CEX/Bridges/Versioned)
+  let globalTok = 0;
+  let globalAll = 0;
+  const catCounts = new Map<string, { tok: number; all: number }>();
+  const cohortCounts = new Map<string, { tok: number; all: number }>();
+
+  for (const p of snapshot.protocols) {
+    if (p.category !== null && EXCL_BOARD_CATS.has(p.category)) continue;
+    if (VERSION_RE.test(p.name)) continue;
+    const cat = p.category ?? 'Other';
+    const ageD = p.listed_at ? Math.max(0, asOfDays - parseUtcDays(p.listed_at)) : null;
+    const bucket = ageBucket(ageD);
+    const tok = hasToken(p) ? 1 : 0;
+
+    globalTok += tok;
+    globalAll += 1;
+
+    const cc = catCounts.get(cat) ?? { tok: 0, all: 0 };
+    cc.tok += tok;
+    cc.all += 1;
+    catCounts.set(cat, cc);
+
+    const key = `${cat}::${bucket}`;
+    const co = cohortCounts.get(key) ?? { tok: 0, all: 0 };
+    co.tok += tok;
+    co.all += 1;
+    cohortCounts.set(key, co);
+  }
+  const globalRate = globalAll > 0 ? globalTok / globalAll : 0.45;
+
+  // 5. Partition Protocols into Ranked Pre-Token Board, Live Tokens, and Set-Aside
+  const preTokenRows: Omit<BoardRow, 'rank'>[] = [];
+  const liveTokens: LiveTokenRow[] = [];
+  const setAside: SetAsideRow[] = [];
+
+  for (const p of snapshot.protocols) {
+    const cat = p.category ?? 'Other';
+    const mainChain = p.chains[0] ?? 'Multi-chain';
+    const curveRaw = 10 ** (fullFit.intercept + fullFit.slope * Math.log10(Math.max(1, p.tvl_usd)) + (catAdjustments.get(cat) ?? 0));
+
+    if (hasToken(p)) {
+      const ratio = p.mcap_usd !== null && p.tvl_usd > 0 ? roundTo(p.mcap_usd / p.tvl_usd, 3) : null;
+      const vsCurve = p.mcap_usd !== null && curveRaw > 0 ? roundTo(p.mcap_usd / curveRaw, 2) : null;
+      liveTokens.push({
+        slug: p.slug,
+        name: p.name,
+        symbol: p.symbol,
+        category: cat,
+        main_chain: mainChain,
+        tvl_usd: p.tvl_usd,
+        mcap_usd: p.mcap_usd,
+        mcap_tvl_ratio: ratio,
+        listed_at: p.listed_at,
+        in_comps: cleanCompSlugs.has(p.slug),
+        curve_implied_usd: Math.max(1, Math.round(curveRaw)),
+        vs_curve_mult: vsCurve,
+      });
+      continue;
+    }
+
+    const onWatchlist = watchlistSet.has(p.slug);
+    const exclReason = onWatchlist ? null : classifySetAside(p);
+    if (exclReason !== null) {
+      setAside.push({
+        slug: p.slug,
+        name: p.name,
+        category: cat,
+        main_chain: mainChain,
+        tvl_usd: p.tvl_usd,
+        reason: exclReason,
+      });
+      continue;
+    }
+
+    // Pre-token valuation
+    const ageDays = p.listed_at ? Math.max(0, asOfDays - parseUtcDays(p.listed_at)) : null;
+    const bucket = ageBucket(ageDays);
+
+    // 2-week TVL projection from 7d rate, clamped to +/-30%, read through curve slope
+    const projTvlFactor =
+      p.change_7d === null ? 1.0 : clamp((1 + p.change_7d / 100) ** 2, 0.7, 1.3);
+    const growthMult = roundTo(projTvlFactor ** fullFit.slope, 4);
+
+    // Seasoning: 0.80 rising linearly to 1.00 at 3 years
+    const seasoningMult =
+      ageDays === null ? 0.9 : roundTo(0.8 + 0.2 * clamp(ageDays / (3 * 365.25), 0, 1), 4);
+
+    const impliedUsd = Math.max(1, Math.round(curveRaw * growthMult * seasoningMult));
+
+    // Empirical Bayes smoothed launch odds for (category x age bucket)
+    const cc = catCounts.get(cat) ?? { tok: 0, all: 0 };
+    const catPrior = (cc.tok + 4 * globalRate) / (cc.all + 4);
+    const co = cohortCounts.get(`${cat}::${bucket}`) ?? { tok: 0, all: 0 };
+    const launchOdds = roundTo(clamp((co.tok + 4 * catPrior) / (co.all + 4), 0.05, 0.95), 3);
+
+    const expectedUsd = Math.max(1, Math.round(impliedUsd * launchOdds));
+    const bandLowUsd = Math.max(1, Math.round(impliedUsd * p10));
+    const bandHighUsd = Math.max(1, Math.round(impliedUsd * p90));
+
+    // Farm plan & economics
+    const recCap = recommendedCapital(p.tvl_usd);
+    const gasPerTx = chainGasPerTx(mainChain);
+    const holdDays = holdDaysByAge(ageDays);
+    const plan = buildFarmSteps(p, mainChain, cat, recCap, gasPerTx, holdDays);
+    const econ = evaluateEconomics(
+      expectedUsd,
+      p.tvl_usd,
+      DEFAULT_CAPITAL,
+      DEFAULT_SHARE,
+      plan.gasUsd,
+      holdDays,
+      plan.effortHours,
+    );
+
+    preTokenRows.push({
+      slug: p.slug,
+      name: p.name,
+      category: cat,
+      chains: p.chains,
+      main_chain: mainChain,
+      tvl_usd: p.tvl_usd,
+      change_7d: p.change_7d,
+      listed_at: p.listed_at,
+      age_days: ageDays,
+      age_bucket: bucket,
+      on_watchlist: onWatchlist,
+      curve_usd: Math.max(1, Math.round(curveRaw)),
+      growth_mult: growthMult,
+      seasoning_mult: seasoningMult,
+      implied_value_usd: impliedUsd,
+      launch_odds: launchOdds,
+      cohort_tokens: co.tok,
+      cohort_total: co.all,
+      expected_value_usd: expectedUsd,
+      band_low_usd: bandLowUsd,
+      band_high_usd: bandHighUsd,
+      rec_capital_usd: recCap,
+      gas_per_tx_usd: gasPerTx,
+      tx_count: plan.txCount,
+      gas_usd: plan.gasUsd,
+      hold_days: holdDays,
+      effort_hours: plan.effortHours,
+      ...econ,
+      farm_steps: plan.steps,
+    });
+  }
+
+  // Sort deterministically: implied_value_usd DESC, expected_value_usd DESC, tvl_usd DESC, slug ASC
+  preTokenRows.sort(
+    (a, b) =>
+      b.implied_value_usd - a.implied_value_usd ||
+      b.expected_value_usd - a.expected_value_usd ||
+      b.tvl_usd - a.tvl_usd ||
+      a.slug.localeCompare(b.slug),
+  );
+
+  const board: BoardRow[] = preTokenRows.map((row, idx) => ({
+    rank: idx + 1,
+    ...row,
+  }));
+
+  liveTokens.sort((a, b) => (b.mcap_usd ?? 0) - (a.mcap_usd ?? 0) || b.tvl_usd - a.tvl_usd || a.slug.localeCompare(b.slug));
+  setAside.sort((a, b) => b.tvl_usd - a.tvl_usd || a.slug.localeCompare(b.slug));
+
+  const watchlistCovered = board.filter((r) => r.on_watchlist).length;
+  const watchlistRows = board.filter((r) => r.on_watchlist);
+  let bestWl: RadarPayload['best_watchlist_nph'] = null;
+  for (const r of watchlistRows) {
+    if (bestWl === null || r.net_per_hour > bestWl.net_per_hour) {
+      bestWl = {
+        slug: r.slug,
+        name: r.name,
+        rank: r.rank,
+        net_per_hour: r.net_per_hour,
+        net_usd: r.net_usd,
+        verdict: r.verdict,
+        main_chain: r.main_chain,
+      };
+    }
+  }
+
+  const categories = [...new Set(board.map((r) => r.category))].sort();
+  const chains = [...new Set(board.map((r) => r.main_chain))].sort();
+
+  const radar: RadarPayload = {
+    as_of: snapshot.as_of,
+    source: snapshot.source,
+    floor_usd: snapshot.floor_usd,
+    counts: {
+      total_protocols: snapshot.protocols.length,
+      watchlist_total: snapshot.watchlist.length,
+      watchlist_covered: watchlistCovered,
+      board_rows: board.length,
+      early_rows: board.length - watchlistCovered,
+      live_tokens: liveTokens.length,
+      set_aside: setAside.length,
+      verdict_farm: board.filter((r) => r.verdict === 'FARM').length,
+      verdict_thin: board.filter((r) => r.verdict === 'THIN').length,
+      verdict_skip: board.filter((r) => r.verdict === 'SKIP').length,
+    },
+    model: {
+      comps_raw: rawComps.length,
+      comps_clean: cleanComps.length,
+      comps_dropped: dropped,
+      intercept: roundTo(fullFit.intercept, 4),
+      slope: roundTo(fullFit.slope, 4),
+      r2: roundTo(fullFit.r2, 4),
+      category_factor_used: useCatFactor,
+      category_loo_base: looStats.median_miss,
+      category_loo_with_factor: looCatStats.median_miss,
+      cv_5fold: cv5Stats,
+      loo_blind: looStats,
+      time_split: timeStats,
+      blind_band_p10: p10,
+      blind_band_p90: p90,
+      tbill_apr: TBILL_APR,
+      default_capital_usd: DEFAULT_CAPITAL,
+      default_airdrop_share: DEFAULT_SHARE,
+    },
+    best_watchlist_nph: bestWl,
+    categories,
+    chains,
+    board,
+    live_tokens: liveTokens,
+    set_aside: setAside,
+  };
+
+  return { board, radar };
+}
+
+export function boardIssue(board: readonly BoardRow[], snapshot: Snapshot): string | null {
+  if (board.length < 100 || board.length > 4000) {
+    return `board length ${board.length} outside [100, 4000]`;
+  }
+  const knownSlugs = new Set(snapshot.protocols.map((p) => p.slug));
+  const seen = new Set<string>();
+  let prevVal = Infinity;
+  let allSame = true;
+  const firstVal = board[0]?.implied_value_usd ?? 0;
+
+  for (let i = 0; i < board.length; i++) {
+    const r = board[i]!;
+    if (!knownSlugs.has(r.slug)) return `unknown slug ${r.slug}`;
+    if (seen.has(r.slug)) return `duplicate slug ${r.slug}`;
+    seen.add(r.slug);
+    if (r.rank !== i + 1) return `rank mismatch at index ${i}: got ${r.rank}`;
+    if (!Number.isInteger(r.implied_value_usd) || r.implied_value_usd <= 0 || r.implied_value_usd > 100_000_000_000_000) {
+      return `invalid implied_value_usd for ${r.slug}: ${r.implied_value_usd}`;
+    }
+    if (r.implied_value_usd > prevVal) return `implied_value_usd rises at rank ${r.rank}`;
+    prevVal = r.implied_value_usd;
+    if (r.implied_value_usd !== firstVal) allSame = false;
+    if (!Array.isArray(r.farm_steps) || r.farm_steps.length < 3 || r.farm_steps.length > 12) {
+      return `invalid farm_steps count for ${r.slug}`;
+    }
+    for (const st of r.farm_steps) {
+      const len = st.trim().length;
+      if (len < 20 || len > 600) return `farm_step length ${len} outside [20,600] for ${r.slug}`;
+    }
+  }
+  if (allSame) return 'all implied_value_usd values are identical';
+  for (const w of snapshot.watchlist) {
+    if (!seen.has(w)) return `missing watchlist slug ${w}`;
+  }
+  return null;
+}
+
+export function serializeDataScript(radar: RadarPayload): string {
+  return `window.__RADAR_DATA__ = ${JSON.stringify(radar)};\n`;
+}
