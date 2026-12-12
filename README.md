@@ -4,7 +4,9 @@
 [![rank](https://make.fun/badge/token-radar-01/fariddesu/makefun-token-radar/rank.svg)](https://make.fun/bounty/token-radar-01/leaderboard?utm_source=github&utm_medium=readme&utm_campaign=token-radar-01)
 [![reward](https://make.fun/badge/token-radar-01/fariddesu/makefun-token-radar/reward.svg)](https://make.fun/bounty/token-radar-01?utm_source=github&utm_medium=readme&utm_campaign=token-radar-01)
 
-Data-driven pre-token launch radar built for make.fun's `token-radar-01` bounty. Fits an OLS log-log comps curve (`log10(FDV) = intercept + slope * log10(TVL)`) over cleaned live DeFi tokens, validates out-of-sample three ways (5-fold CV, leave-one-out blind with asymmetric P10–P90 band, and time-split), computes empirical category × age cohort launch odds, covers 40/40 watchlist protocols across 198 ranked pre-token rows (separating 416 live tokens and 144 set-aside protocols), and generates concrete 7-step farm plans with live capital/airdrop-share economics in a static offline dashboard.
+Pre-token launch radar for make.fun's `token-radar-01` bounty (v3). A log-log OLS comps curve (`log10(FDV) = a + b*log10(TVL)`) over cleaned live DeFi tokens, validated out-of-sample three ways (leave-one-out blind, 5-fold CV, time-split), empirical-Bayes category x age cohort launch odds, 40/40 watchlist coverage inside 198 ranked pre-token rows (416 live tokens and 144 set-aside protocols kept apart), 7-step farm plans with live capital / airdrop-share economics, all in an offline static dashboard.
+
+v3 swing, gated (a component ships only if its out-of-sample gate passes; the dashboard and `MODEL_REPORT.md` show every attempt): per-category curves with n/(n+10) shrinkage, a comps-calibrated growth multiplier, a TVL-tier third odds dimension, and the top-20 parentProtocol gap. On the frozen snapshot none of the four passed (reasons are printed in the dashboard), so ranked numbers equal v1; the in-browser **Refit model** control, validation scorecard, per-category summary, cohort odds table and integrity strip are new and visible in the screenshots.
 
 ## Run it
 

@@ -14,6 +14,19 @@ export interface SnapshotProtocol {
   symbol: string | null;
 }
 
+import {
+  calibrateGrowth,
+  evaluateTriple,
+  familyOf,
+  fitCurveSet,
+  identityGroup,
+  ols,
+  runVariant,
+  type CompPt,
+  type GrowthCalibration,
+  type VariantResult,
+} from './swing.ts';
+
 export interface Snapshot {
   as_of: string;
   source: string;
@@ -57,6 +70,72 @@ export interface ModelSummary {
   tbill_apr: number;
   default_capital_usd: number;
   default_airdrop_share: number;
+  swing: SwingSummary;
+}
+
+export interface ValidationRow {
+  r2: number;
+  loo: number;
+  cv5: number;
+  ts: number;
+}
+
+export interface SwingComponent {
+  id: string;
+  title: string;
+  shipped: boolean;
+  gate: string;
+  outcome: string;
+}
+
+export interface SwingSummary {
+  v1: ValidationRow;
+  v3: ValidationRow;
+  variants: VariantResult[];
+  growth: GrowthCalibration & { shipped: boolean };
+  tiers: {
+    tier_edges_usd: number[];
+    cells_total: number;
+    cells_ge10: number;
+    needed_cells: number;
+    needed_cells_ge10: number;
+    max_cell_n: number;
+    shipped: boolean;
+  };
+  category_summary: {
+    category: string;
+    n: number;
+    raw_slope: number;
+    raw_r2: number | null;
+    shrink_w: number;
+    status: string;
+  }[];
+  category_curves: { category: string; a: number; b: number; n: number; w: number }[];
+  components: SwingComponent[];
+}
+
+export interface CohortCell {
+  category: string;
+  age_bucket: string;
+  tokens: number;
+  total: number;
+  odds: number;
+  board_rows: number;
+}
+
+export interface Integrity {
+  total: number;
+  ranked: number;
+  watchlist: number;
+  early: number;
+  early_above_floor_off_wl: number;
+  early_below_floor: number;
+  live_tokens: number;
+  set_aside: number;
+  set_aside_reasons: { reason: string; count: number }[];
+  off_wl_top20: { rank: number; name: string; tvl_usd: number }[];
+  off_wl_total: number;
+  parent_rule: string;
 }
 
 export interface BoardRow {
@@ -109,6 +188,7 @@ export interface LiveTokenRow {
   mcap_tvl_ratio: number | null;
   listed_at: string | null;
   in_comps: boolean;
+  comp_idx: number | null;
   curve_implied_usd: number;
   vs_curve_mult: number | null;
 }
@@ -139,6 +219,8 @@ export interface RadarPayload {
     verdict_skip: number;
   };
   model: ModelSummary;
+  cohorts: CohortCell[];
+  integrity: Integrity;
   best_watchlist_nph: {
     slug: string;
     name: string;
@@ -591,6 +673,60 @@ export function buildRadar(snapshot: Snapshot): { board: BoardRow[]; radar: Rada
     train_n: timeTrain.length,
   };
 
+  // ---- v3 swing: gated experiments (each ships only if its out-of-sample gate passes) ----
+  const swingPts: CompPt[] = compPts.map((pt) => ({
+    slug: pt.p.slug,
+    x: pt.x,
+    y: pt.y,
+    cat: pt.p.category ?? 'Other',
+    listed_at: pt.p.listed_at,
+    change_7d: pt.p.change_7d,
+  }));
+  const baseTriple = evaluateTriple(swingPts, Infinity, 10, identityGroup);
+  if (
+    roundTo(baseTriple.loo, 3) !== looStats.median_miss ||
+    roundTo(baseTriple.cv5, 3) !== cv5Stats.median_miss ||
+    roundTo(baseTriple.ts, 3) !== timeStats.median_miss
+  ) {
+    throw new Error('swing harness does not reproduce the v1 validation numbers');
+  }
+  const SWING_MIN_N = 15;
+  const SWING_SHRINK_H = 10;
+  const variants: VariantResult[] = [
+    runVariant(swingPts, baseTriple, 'per-category', `Per-category curves, n>=${SWING_MIN_N} (spec)`, SWING_MIN_N, 'raw DefiLlama category', identityGroup),
+    runVariant(swingPts, baseTriple, 'per-category-n10', 'Per-category curves, relaxed n>=10 (extra)', 10, 'raw DefiLlama category', identityGroup),
+    runVariant(swingPts, baseTriple, 'family-n15', 'Pooled category families, n>=15 (extra)', SWING_MIN_N, '5 pre-registered families', familyOf),
+  ];
+  const shipCats = variants[0]!.pass;
+  const csAll = fitCurveSet(swingPts, SWING_MIN_N, SWING_SHRINK_H, identityGroup);
+  const growthCal = calibrateGrowth(swingPts, fullFit.slope);
+  const shipGrowth = growthCal.pass;
+
+  const catSizeMap = new Map<string, CompPt[]>();
+  for (const sp of swingPts) {
+    const arr = catSizeMap.get(sp.cat);
+    if (arr) arr.push(sp);
+    else catSizeMap.set(sp.cat, [sp]);
+  }
+  const categorySummary = [...catSizeMap.entries()]
+    .filter(([, arr]) => arr.length >= 3)
+    .sort((a, b) => b[1].length - a[1].length || a[0].localeCompare(b[0]))
+    .slice(0, 8)
+    .map(([category, arr]) => {
+      const f = ols(arr);
+      const my = arr.reduce((s2, q) => s2 + q.y, 0) / arr.length;
+      const ssTot = arr.reduce((s2, q) => s2 + (q.y - my) ** 2, 0);
+      const ssRes = arr.reduce((s2, q) => s2 + (q.y - f.a - f.b * q.x) ** 2, 0);
+      return {
+        category,
+        n: arr.length,
+        raw_slope: roundTo(f.b, 3),
+        raw_r2: arr.length >= 4 && ssTot > 0 ? roundTo(1 - ssRes / ssTot, 3) : null,
+        shrink_w: roundTo(arr.length / (arr.length + SWING_SHRINK_H), 3),
+        status: csAll.cats.has(category) && shipCats ? 'own curve (shrunk)' : `global fallback (n<${SWING_MIN_N})`,
+      };
+    });
+
   // Optional category adjustments (only computed if LOO proved it helps)
   const catAdjustments = new Map<string, number>();
   if (useCatFactor) {
@@ -639,6 +775,39 @@ export function buildRadar(snapshot: Snapshot): { board: BoardRow[]; radar: Rada
   }
   const globalRate = globalAll > 0 ? globalTok / globalAll : 0.45;
 
+  // Third odds dimension candidate: TVL tier (< $15M, $15-50M, >= $50M floor). Ships only if every cell a board row uses has >= 10 protocols.
+  const TIER_EDGES = [15_000_000, 50_000_000];
+  const tierOf = (tvl: number): string => (tvl < TIER_EDGES[0]! ? '<$15M' : tvl < TIER_EDGES[1]! ? '$15-50M' : '>=$50M');
+  const tierCounts = new Map<string, { tok: number; all: number }>();
+  for (const p of snapshot.protocols) {
+    if (p.category !== null && EXCL_BOARD_CATS.has(p.category)) continue;
+    if (VERSION_RE.test(p.name)) continue;
+    const ageD = p.listed_at ? Math.max(0, asOfDays - parseUtcDays(p.listed_at)) : null;
+    const key = `${p.category ?? 'Other'}::${ageBucket(ageD)}::${tierOf(p.tvl_usd)}`;
+    const tc = tierCounts.get(key) ?? { tok: 0, all: 0 };
+    tc.tok += hasToken(p) ? 1 : 0;
+    tc.all += 1;
+    tierCounts.set(key, tc);
+  }
+  const neededCells = new Set<string>();
+  for (const p of snapshot.protocols) {
+    if (hasToken(p)) continue;
+    if (!watchlistSet.has(p.slug) && classifySetAside(p) !== null) continue;
+    const ageD = p.listed_at ? Math.max(0, asOfDays - parseUtcDays(p.listed_at)) : null;
+    neededCells.add(`${p.category ?? 'Other'}::${ageBucket(ageD)}::${tierOf(p.tvl_usd)}`);
+  }
+  const neededGe10 = [...neededCells].filter((k) => (tierCounts.get(k)?.all ?? 0) >= 10).length;
+  const shipTiers = neededCells.size > 0 && neededGe10 === neededCells.size;
+  const tiersSummary = {
+    tier_edges_usd: TIER_EDGES,
+    cells_total: tierCounts.size,
+    cells_ge10: [...tierCounts.values()].filter((v) => v.all >= 10).length,
+    needed_cells: neededCells.size,
+    needed_cells_ge10: neededGe10,
+    max_cell_n: Math.max(0, ...[...tierCounts.values()].map((v) => v.all)),
+    shipped: shipTiers,
+  };
+
   // 5. Partition Protocols into Ranked Pre-Token Board, Live Tokens, and Set-Aside
   const preTokenRows: Omit<BoardRow, 'rank'>[] = [];
   const liveTokens: LiveTokenRow[] = [];
@@ -647,7 +816,9 @@ export function buildRadar(snapshot: Snapshot): { board: BoardRow[]; radar: Rada
   for (const p of snapshot.protocols) {
     const cat = p.category ?? 'Other';
     const mainChain = p.chains[0] ?? 'Multi-chain';
-    const curveRaw = 10 ** (fullFit.intercept + fullFit.slope * Math.log10(Math.max(1, p.tvl_usd)) + (catAdjustments.get(cat) ?? 0));
+    const catCurve = shipCats ? csAll.cats.get(cat) : undefined;
+    const cv = catCurve ?? { a: fullFit.intercept, b: fullFit.slope };
+    const curveRaw = 10 ** (cv.a + cv.b * Math.log10(Math.max(1, p.tvl_usd)) + (catAdjustments.get(cat) ?? 0));
 
     if (hasToken(p)) {
       const ratio = p.mcap_usd !== null && p.tvl_usd > 0 ? roundTo(p.mcap_usd / p.tvl_usd, 3) : null;
@@ -663,6 +834,7 @@ export function buildRadar(snapshot: Snapshot): { board: BoardRow[]; radar: Rada
         mcap_tvl_ratio: ratio,
         listed_at: p.listed_at,
         in_comps: cleanCompSlugs.has(p.slug),
+        comp_idx: cleanComps.indexOf(p) >= 0 ? cleanComps.indexOf(p) : null,
         curve_implied_usd: Math.max(1, Math.round(curveRaw)),
         vs_curve_mult: vsCurve,
       });
@@ -690,7 +862,7 @@ export function buildRadar(snapshot: Snapshot): { board: BoardRow[]; radar: Rada
     // 2-week TVL projection from 7d rate, clamped to +/-30%, read through curve slope
     const projTvlFactor =
       p.change_7d === null ? 1.0 : clamp((1 + p.change_7d / 100) ** 2, 0.7, 1.3);
-    const growthMult = roundTo(projTvlFactor ** fullFit.slope, 4);
+    const growthMult = shipGrowth ? roundTo(10 ** (growthCal.beta * Math.log10(projTvlFactor)), 4) : roundTo(projTvlFactor ** cv.b, 4);
 
     // Seasoning: 0.80 rising linearly to 1.00 at 3 years
     const seasoningMult =
@@ -702,7 +874,11 @@ export function buildRadar(snapshot: Snapshot): { board: BoardRow[]; radar: Rada
     const cc = catCounts.get(cat) ?? { tok: 0, all: 0 };
     const catPrior = (cc.tok + 4 * globalRate) / (cc.all + 4);
     const co = cohortCounts.get(`${cat}::${bucket}`) ?? { tok: 0, all: 0 };
-    const launchOdds = roundTo(clamp((co.tok + 4 * catPrior) / (co.all + 4), 0.05, 0.95), 3);
+    const ct = tierCounts.get(`${cat}::${bucket}::${tierOf(p.tvl_usd)}`) ?? { tok: 0, all: 0 };
+    const odds2d = (co.tok + 4 * catPrior) / (co.all + 4);
+    const launchOdds = shipTiers
+      ? roundTo(clamp((ct.tok + 4 * odds2d) / (ct.all + 4), 0.05, 0.95), 3)
+      : roundTo(clamp(odds2d, 0.05, 0.95), 3);
 
     const expectedUsd = Math.max(1, Math.round(impliedUsd * launchOdds));
     const bandLowUsd = Math.max(1, Math.round(impliedUsd * p10));
@@ -740,8 +916,8 @@ export function buildRadar(snapshot: Snapshot): { board: BoardRow[]; radar: Rada
       seasoning_mult: seasoningMult,
       implied_value_usd: impliedUsd,
       launch_odds: launchOdds,
-      cohort_tokens: co.tok,
-      cohort_total: co.all,
+      cohort_tokens: shipTiers ? ct.tok : co.tok,
+      cohort_total: shipTiers ? ct.all : co.all,
       expected_value_usd: expectedUsd,
       band_low_usd: bandLowUsd,
       band_high_usd: bandHighUsd,
@@ -793,6 +969,93 @@ export function buildRadar(snapshot: Snapshot): { board: BoardRow[]; radar: Rada
   const categories = [...new Set(board.map((r) => r.category))].sort();
   const chains = [...new Set(board.map((r) => r.main_chain))].sort();
 
+  const cohortMap = new Map<string, CohortCell>();
+  for (const r of board) {
+    const k = `${r.category}::${r.age_bucket}`;
+    const cell = cohortMap.get(k);
+    if (cell) cell.board_rows += 1;
+    else cohortMap.set(k, { category: r.category, age_bucket: r.age_bucket, tokens: r.cohort_tokens, total: r.cohort_total, odds: r.launch_odds, board_rows: 1 });
+  }
+  const cohorts = [...cohortMap.values()].sort(
+    (a, b) => b.board_rows - a.board_rows || b.total - a.total || a.category.localeCompare(b.category) || a.age_bucket.localeCompare(b.age_bucket),
+  );
+
+  const reasonCounts = new Map<string, number>();
+  for (const sa of setAside) {
+    const label = sa.reason.split(' — ')[0]!;
+    reasonCounts.set(label, (reasonCounts.get(label) ?? 0) + 1);
+  }
+  const offWl = board.filter((r) => !r.on_watchlist && r.tvl_usd >= snapshot.floor_usd);
+  const integrity: Integrity = {
+    total: snapshot.protocols.length,
+    ranked: board.length,
+    watchlist: watchlistCovered,
+    early: board.length - watchlistCovered,
+    early_above_floor_off_wl: offWl.length,
+    early_below_floor: board.length - watchlistCovered - offWl.length,
+    live_tokens: liveTokens.length,
+    set_aside: setAside.length,
+    set_aside_reasons: [...reasonCounts.entries()].map(([reason, count]) => ({ reason, count })).sort((a, b) => b.count - a.count || a.reason.localeCompare(b.reason)),
+    off_wl_top20: offWl.filter((r) => r.rank <= 20).map((r) => ({ rank: r.rank, name: r.name, tvl_usd: r.tvl_usd })),
+    off_wl_total: offWl.length,
+    parent_rule:
+      'The watchlist drops any protocol with a DefiLlama parentProtocol. The snapshot carries no parentProtocol field and no parent TVL, so a parent cannot be attributed or its row restored from frozen data; these rows stay ranked but tagged OFF-WL and the 40/40 watchlist contract is unchanged.',
+  };
+
+  const v1Row: ValidationRow = { r2: roundTo(fullFit.r2, 4), loo: looStats.median_miss, cv5: cv5Stats.median_miss, ts: timeStats.median_miss };
+  const swing: SwingSummary = {
+    v1: v1Row,
+    v3: shipCats ? { r2: v1Row.r2, loo: roundTo(variants[0]!.loo, 3), cv5: roundTo(variants[0]!.cv5, 3), ts: roundTo(variants[0]!.ts, 3) } : v1Row,
+    variants,
+    growth: { ...growthCal, shipped: shipGrowth },
+    tiers: tiersSummary,
+    category_summary: categorySummary,
+    category_curves: shipCats ? [...csAll.cats.entries()].map(([category, c]) => ({ category, a: roundTo(c.a, 4), b: roundTo(c.b, 4), n: c.n, w: roundTo(c.w, 3) })) : [],
+    components: [
+      {
+        id: 'category-curves',
+        title: 'Per-category curves + shrinkage n/(n+10)',
+        shipped: shipCats,
+        gate: 'LOO median miss < v1 AND 5-fold, time-split not worse',
+        outcome: shipCats
+          ? 'shipped'
+          : `NOT shipped: no category has n>=${SWING_MIN_N} clean comps (largest is ${Math.max(...[...catSizeMap.values()].map((a) => a.length))}). Extras also rejected: n>=10 gives LOO x${variants[1]!.loo.toFixed(3)} / 5f x${variants[1]!.cv5.toFixed(3)}; pooled families give LOO x${variants[2]!.loo.toFixed(3)} / 5f x${variants[2]!.cv5.toFixed(3)} (v1 x${baseTriple.loo.toFixed(3)} / x${baseTriple.cv5.toFixed(3)}). Global curve kept for every category.`,
+      },
+      {
+        id: 'growth-calibration',
+        title: 'Growth multiplier calibrated from comps',
+        shipped: shipGrowth,
+        gate: '|t| >= 2 on LOO-residual regression AND LOO improves',
+        outcome: shipGrowth
+          ? 'shipped'
+          : `NOT shipped: fitted coefficient ${growthCal.beta.toFixed(3)} (se ${growthCal.se.toFixed(3)}, t=${growthCal.t.toFixed(2)}, n=${growthCal.n}) is not significant. Fixed +/-30% 2-week rule kept.`,
+      },
+      {
+        id: 'odds-tvl-tier',
+        title: 'Launch odds third dimension (TVL tier)',
+        shipped: shipTiers,
+        gate: 'every shipped cell has >=10 protocols',
+        outcome: shipTiers
+          ? 'shipped'
+          : `NOT shipped: only ${neededGe10} of ${neededCells.size} category x age x tier cells used by board rows hold >=10 protocols (largest cell n=${tiersSummary.max_cell_n}). Category x age odds kept.`,
+      },
+      {
+        id: 'parent-protocol',
+        title: 'Top-20 parentProtocol gap',
+        shipped: false,
+        gate: 'attribute parent TVL from frozen data or keep tag with reason',
+        outcome: `Kept OFF-WL tag on ${integrity.off_wl_top20.length} top-20 rows (${integrity.off_wl_total} in all): the snapshot has no parentProtocol field or parent TVL, so nothing can be attributed without inventing data.`,
+      },
+      {
+        id: 'transparency',
+        title: 'Refit control + integrity strip',
+        shipped: true,
+        gate: 'no ranked number changes',
+        outcome: 'shipped: in-browser Refit (coefficients + held-out error) and integrity strip; board numbers identical to v1.',
+      },
+    ],
+  };
+
   const radar: RadarPayload = {
     as_of: snapshot.as_of,
     source: snapshot.source,
@@ -827,7 +1090,10 @@ export function buildRadar(snapshot: Snapshot): { board: BoardRow[]; radar: Rada
       tbill_apr: TBILL_APR,
       default_capital_usd: DEFAULT_CAPITAL,
       default_airdrop_share: DEFAULT_SHARE,
+      swing,
     },
+    cohorts,
+    integrity,
     best_watchlist_nph: bestWl,
     categories,
     chains,
