@@ -14,6 +14,7 @@ export interface SnapshotProtocol {
   symbol: string | null;
 }
 
+import { runAccuracy, type AccPt, type Trial } from './accuracy.ts';
 import {
   calibrateGrowth,
   evaluateTriple,
@@ -47,7 +48,28 @@ export interface TimeSplitMetric extends ValidationMetric {
   train_n: number;
 }
 
+export interface AccuracySummary {
+  trials: Trial[];
+  shipped_curve: string;
+  shipped_growth: string;
+  undated_comps: number;
+  beta: number;
+  beta_se: number;
+  beta_t: number;
+  within: {
+    loo_2x: number;
+    loo_3x: number;
+    cv5_2x: number;
+    cv5_3x: number;
+    ts_2x: number;
+    ts_3x: number;
+    insample_2x: number;
+    insample_3x: number;
+  };
+}
+
 export interface ModelSummary {
+  accuracy: AccuracySummary;
   comps_raw: number;
   comps_clean: number;
   comps_dropped: {
@@ -690,6 +712,45 @@ export function buildRadar(snapshot: Snapshot): { board: BoardRow[]; radar: Rada
   ) {
     throw new Error('swing harness does not reproduce the v1 validation numbers');
   }
+  // ---- v3.1 accuracy tests: pre-registered, one pass each (see lib/accuracy.ts) ----
+  const clampGrowth = (c: number | null): number => (c === null ? 1 : clamp((1 + c / 100) ** 2, 0.7, 1.3));
+  const accPts: AccPt[] = compPts.map((pt) => ({
+    slug: pt.p.slug,
+    x: pt.x,
+    y: pt.y,
+    la: pt.p.listed_at ? Math.log10(Math.max(1, asOfDays - parseUtcDays(pt.p.listed_at))) : null,
+    lc: Math.log10(Math.max(1, pt.p.chains.length)),
+    g: Math.log10(clampGrowth(pt.p.change_7d)),
+    listed_at: pt.p.listed_at,
+  }));
+  const acc = runAccuracy(accPts);
+  if (acc.spec.kind !== 'ols' || acc.spec.feats.length > 0 || acc.growth !== 'curve-slope') {
+    throw new Error('a v3.1 accuracy variant passed its gate; the board wiring only supports the v1 curve and fixed growth rule');
+  }
+  if (roundTo(acc.v1.loo, 3) !== looStats.median_miss || roundTo(acc.v1.cv5, 3) !== cv5Stats.median_miss || roundTo(acc.v1.ts, 3) !== timeStats.median_miss) {
+    throw new Error('accuracy harness does not reproduce the v1 validation numbers');
+  }
+  const pct1 = (v: number): number => roundTo(v, 1);
+  const accuracy: AccuracySummary = {
+    trials: acc.trials,
+    shipped_curve: 'v1 OLS log-log curve (LAD, log-age and chain-count variants all failed the gate)',
+    shipped_growth: 'fixed +/-30% 2-week rule read through the curve slope (fitted exponent and no-growth both failed the gate)',
+    undated_comps: accPts.filter((q) => q.la === null).length,
+    beta: roundTo(acc.beta, 3),
+    beta_se: roundTo(acc.beta_se, 3),
+    beta_t: roundTo(acc.beta_t, 2),
+    within: {
+      loo_2x: pct1(acc.v1.loo_w2),
+      loo_3x: pct1(acc.v1.loo_w3),
+      cv5_2x: pct1(acc.v1.cv5_w2),
+      cv5_3x: pct1(acc.v1.cv5_w3),
+      ts_2x: pct1(acc.v1.ts_w2),
+      ts_3x: pct1(acc.v1.ts_w3),
+      insample_2x: pct1(acc.v1.is_w2),
+      insample_3x: pct1(acc.v1.is_w3),
+    },
+  };
+
   const SWING_MIN_N = 15;
   const SWING_SHRINK_H = 10;
   const variants: VariantResult[] = [
@@ -1046,12 +1107,31 @@ export function buildRadar(snapshot: Snapshot): { board: BoardRow[]; radar: Rada
         gate: 'attribute parent TVL from frozen data or keep tag with reason',
         outcome: `Kept OFF-WL tag on ${integrity.off_wl_top20.length} top-20 rows (${integrity.off_wl_total} in all): the snapshot has no parentProtocol field or parent TVL, so nothing can be attributed without inventing data.`,
       },
+      ...(['lad', 'age', 'chains', 'growth-fitted', 'growth-none'] as const).map((id) => {
+        const t = accuracy.trials.find((q) => q.id === id)!;
+        const ref = id.startsWith('growth') ? 'growth (c) x' + accuracy.trials.find((q) => q.id === 'growth-fixed')!.loo.toFixed(3) + ' / ' + accuracy.trials.find((q) => q.id === 'growth-fixed')!.cv5.toFixed(3) + ' / ' + accuracy.trials.find((q) => q.id === 'growth-fixed')!.ts.toFixed(3) : `v1 x${looStats.median_miss.toFixed(3)} / ${cv5Stats.median_miss.toFixed(3)} / ${timeStats.median_miss.toFixed(3)}`;
+        const why = id === 'growth-fitted' ? ` Fitted exponent ${accuracy.beta} (se ${accuracy.beta_se}, t=${accuracy.beta_t}) is not significant, so it is unsupported.` : id === 'age' ? ` ${accuracy.undated_comps} undated comps got the training-median age.` : '';
+        return {
+          id: `v31-${id}`,
+          title: t.label,
+          shipped: false,
+          gate: 'LOO < ref AND 5-fold, time-split not worse (one pass)',
+          outcome: `NOT shipped: LOO x${t.loo.toFixed(3)} / 5f x${t.cv5.toFixed(3)} / ts x${t.ts.toFixed(3)} vs ${ref}.${why}`,
+        };
+      }),
       {
         id: 'transparency',
         title: 'Refit control + integrity strip',
         shipped: true,
         gate: 'no ranked number changes',
         outcome: 'shipped: in-browser Refit (coefficients + held-out error) and integrity strip; board numbers identical to v1.',
+      },
+      {
+        id: 'accuracy-tile',
+        title: 'Accuracy tile + thin-cell warning',
+        shipped: true,
+        gate: 'visibility only, no ranked number changes',
+        outcome: `shipped: share of comps within 2x / 3x (LOO blind ${accuracy.within.loo_2x}% / ${accuracy.within.loo_3x}%, in-sample ${accuracy.within.insample_2x}% / ${accuracy.within.insample_3x}%) and a warning on launch-odds cells with n<10 protocols.`,
       },
     ],
   };
@@ -1073,6 +1153,7 @@ export function buildRadar(snapshot: Snapshot): { board: BoardRow[]; radar: Rada
       verdict_skip: board.filter((r) => r.verdict === 'SKIP').length,
     },
     model: {
+      accuracy,
       comps_raw: rawComps.length,
       comps_clean: cleanComps.length,
       comps_dropped: dropped,

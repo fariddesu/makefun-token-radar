@@ -121,6 +121,10 @@
     return '<span class="' + (better ? 'pos' : worse ? 'neg' : 'mute') + '">' + (better ? 'better' : worse ? 'WORSE' : 'unchanged') + '</span>';
   };
 
+  function thinWarn(tokens, total) {
+    return total < 10 ? '<span class="thin-warn">thin cell: ' + tokens + '/' + total + ' — treat odds as shrunk, not precise</span>' : '';
+  }
+
   function renderIntegrity() {
     const g = DATA.integrity;
     const chips = g.set_aside_reasons.map(function (r) { return '<span class="chip">' + esc(r.reason) + ' <b>' + r.count + '</b></span>'; }).join('');
@@ -144,7 +148,7 @@
         tbl(['n comps', 'log10(FDV) =', 'R²', 'LOO miss', '5-fold miss', 'time-split miss', 'own-curve categories'], [[
           R.n, R.a.toFixed(4) + ' + ' + R.b.toFixed(4) + '·log10(TVL)', R.r2.toFixed(4), xm(R.loo), xm(R.cv5), xm(R.ts) + ' (n=' + R.tsN + ')', R.cats.length ? esc(R.cats.join(', ')) : 'none',
         ]]) +
-        '<div class="dim" style="margin-top:4px;">' + (same ? '<span class="pos">Matches the build-time validation exactly (v1 = v3).</span>' : R.minN === 15 ? '<span class="neg">Differs from the build.</span>' : 'Relaxed threshold: compare with the v1 row above — it does not pass the gate.') + '</div>';
+        '<div class="dim" style="margin-top:4px;">' + (same ? '<span class="pos">Matches the build-time validation exactly (= v1 = shipped v3.1).</span>' : R.minN === 15 ? '<span class="neg">Differs from the build.</span>' : 'Relaxed threshold: compare with the v1 row above — it does not pass the gate.') + '</div>';
     }
     return (
       '<div class="card refit"><h3>Refit model (in browser, frozen snapshot)</h3><div class="refit-bar">' +
@@ -158,8 +162,10 @@
     const v = SW.v1, w = SW.v3;
     const vrows = [
       ['<b>v1</b> global curve (recomputed)', v.r2.toFixed(4), xm(v.loo), xm(v.cv5), xm(v.ts), 'baseline'],
-      ['<b class="gold">v3</b> shipped model', w.r2.toFixed(4), xm(w.loo), xm(w.cv5), xm(w.ts), v.loo === w.loo && v.cv5 === w.cv5 && v.ts === w.ts ? '<span class="mute">= v1 (no swing passed its gate)</span>' : delta(v.loo, w.loo, true) + ' / ' + delta(v.cv5, w.cv5, true) + ' / ' + delta(v.ts, w.ts, true)],
-    ].concat(SW.variants.map(function (t) {
+      ['<b class="gold">v3.1</b> shipped model', w.r2.toFixed(4), xm(w.loo), xm(w.cv5), xm(w.ts), v.loo === w.loo && v.cv5 === w.cv5 && v.ts === w.ts ? '<span class="mute">= v1 (no variant passed its gate)</span>' : delta(v.loo, w.loo, true) + ' / ' + delta(v.cv5, w.cv5, true) + ' / ' + delta(v.ts, w.ts, true)],
+    ].concat(DATA.model.accuracy.trials.filter(function (t) { return t.pass !== null; }).map(function (t) {
+      return ['v3.1 tried: ' + esc(t.label), t.r2 == null ? '—' : t.r2.toFixed(4), xm(t.loo), xm(t.cv5), xm(t.ts), t.pass ? '<span class="pos">PASS</span>' : '<span class="neg">FAIL gate</span> vs ' + esc(t.reference)];
+    })).concat(SW.variants.map(function (t) {
       return ['tried: ' + esc(t.label), '—', xm(t.loo), xm(t.cv5), xm(t.ts), t.pass ? '<span class="pos">PASS</span>' : '<span class="neg">FAIL gate</span>' + (t.qualifying.length ? '' : ' (no category n≥' + t.min_n + ')')];
     }));
     const comps = SW.components.map(function (k) {
@@ -169,20 +175,21 @@
       return [esc(r.category), r.n, r.raw_slope.toFixed(2), r.raw_r2 == null ? '—' : r.raw_r2.toFixed(2), r.shrink_w.toFixed(2), esc(r.status)];
     });
     const coh = DATA.cohorts.slice(0, 9).map(function (k) {
-      return [esc(k.category), esc(k.age_bucket), k.tokens + '/' + k.total, (k.odds * 100).toFixed(1) + '%', k.board_rows];
+      return [esc(k.category), esc(k.age_bucket), k.tokens + '/' + k.total + (k.total < 10 ? ' <span class="thin-warn">thin cell · n&lt;10</span>' : ''), (k.odds * 100).toFixed(1) + '%', k.board_rows];
     });
     return (
       '<section class="evidence">' +
       renderIntegrity() +
       '<div class="ev-grid">' +
-      '<div class="card"><h3>Validation: v1 baseline vs v3 (median miss, out-of-sample)</h3>' +
+      '<div class="card"><h3>Validation: v1 baseline vs v3.1 (median miss, out-of-sample)</h3>' +
       tbl(['Model', 'R²', 'LOO blind', '5-fold CV', 'Time-split', 'Δ vs v1 / gate'], vrows) +
       '<ul class="gate-list">' + comps + '</ul></div>' +
       '<div class="detail-stack">' +
       '<div class="card"><h3>Per-category curves (shrink n/(n+10), needs n ≥ 15 clean comps)</h3>' +
       tbl(['Category', 'n', 'Raw slope', 'Raw R²', 'Shrink w', 'Status'], cats) + '</div>' +
       '<div class="card"><h3>Cohort launch odds: tokens/total per category × age cell (' + DATA.cohorts.length + ' cells in use; busiest shown)</h3>' +
-      tbl(['Category', 'Age', 'Tokens/total', 'Smoothed odds', 'Board rows'], coh) + '</div>' +
+      tbl(['Category', 'Age', 'Tokens/total', 'Smoothed odds', 'Board rows'], coh) +
+      '<div class="dim" style="margin-top:4px;">Thin cell = fewer than 10 protocols: ' + DATA.cohorts.filter(function (k) { return k.total < 10; }).length + ' of ' + DATA.cohorts.length + ' cells. Odds are shrunk toward the category prior, not precise; the values are unchanged.</div></div>' +
       '</div></div>' +
       renderRefit() +
       '</section>'
@@ -230,7 +237,7 @@
       '<section class="hero">' +
       '<div class="hero-top">' +
       '<div>' +
-      '<div class="brand-kicker">Token Launch Radar v3 · Offline Analytical Board</div>' +
+      '<div class="brand-kicker">Token Launch Radar v3.1 · Offline Analytical Board</div>' +
       '<h1>Pre-Token Protocol Valuation &amp; Farm Economics</h1>' +
       '<p class="hero-sub">Data-derived OLS comps curve over live DeFi tokens, empirical cohort launch odds, and chain-calibrated farm plans. No hardcoded names, no invented launch dates.</p>' +
       '</div>' +
@@ -255,6 +262,11 @@
       '<div class="kpi-label">Blind LOO Miss</div>' +
       '<div class="kpi-val">×' + m.loo_blind.median_miss.toFixed(2) + '</div>' +
       '<div class="kpi-sub">' + m.loo_blind.within_3x_pct.toFixed(1) + '% ≤3× · 5f ×' + m.cv_5fold.median_miss.toFixed(2) + ' · ts ×' + m.time_split.median_miss.toFixed(2) + '</div>' +
+      '</div>' +
+      '<div class="kpi">' +
+      '<div class="kpi-label">Within 2× / 3× (blind LOO)</div>' +
+      '<div class="kpi-val">' + m.accuracy.within.loo_2x.toFixed(1) + '% / ' + m.accuracy.within.loo_3x.toFixed(1) + '%</div>' +
+      '<div class="kpi-sub">comps · in-sample ' + m.accuracy.within.insample_2x.toFixed(1) + '% / ' + m.accuracy.within.insample_3x.toFixed(1) + '%</div>' +
       '</div>' +
       '<div class="kpi">' +
       '<div class="kpi-label">Best Overall $/hr</div>' +
@@ -377,7 +389,7 @@
       '<span class="k">Age Seasoning (0.80 → 1.00 at 3y)</span><span class="v">×' + r.seasoning_mult.toFixed(3) + '</span>' +
       '<span class="k">Implied Token Value</span><span class="v gold">' + fmtUsd(r.implied_value_usd) + '</span>' +
       '<span class="k">Blind LOO Band (P10–P90, not symmetric fit)</span><span class="v">' + fmtUsd(r.band_low_usd) + ' – ' + fmtUsd(r.band_high_usd) + '</span>' +
-      '<span class="k">Cohort Launch Odds (' + esc(r.category) + ' · ' + esc(r.age_bucket) + ')</span><span class="v">' + (r.launch_odds * 100).toFixed(1) + '% (' + r.cohort_tokens + '/' + r.cohort_total + ' live)</span>' +
+      '<span class="k">Cohort Launch Odds (' + esc(r.category) + ' · ' + esc(r.age_bucket) + ')</span><span class="v">' + (r.launch_odds * 100).toFixed(1) + '% (' + r.cohort_tokens + '/' + r.cohort_total + ' live)' + thinWarn(r.cohort_tokens, r.cohort_total) + '</span>' +
       '<span class="k">Expected Value (Implied × Odds)</span><span class="v">' + fmtUsd(r.expected_value_usd) + '</span>' +
       '</div>' +
       '</div>' +
@@ -409,7 +421,7 @@
       '</div>' +
       '<div class="card">' +
       '<h3>Cohort &amp; Comps Context (5 Nearest Live Comps by TVL)</h3>' +
-      '<div class="dim" style="font-size:11.5px;margin-bottom:5px;">Cohort <strong style="color:var(--ink);">' + esc(r.category) + ' · ' + esc(r.age_bucket) + '</strong>: <strong style="color:var(--ink);">' + r.cohort_tokens + '/' + r.cohort_total + '</strong> already have a token → <strong style="color:var(--gold);">' + (r.launch_odds * 100).toFixed(1) + '%</strong> smoothed launch odds.</div>' +
+      '<div class="dim" style="font-size:11.5px;margin-bottom:5px;">Cohort <strong style="color:var(--ink);">' + esc(r.category) + ' · ' + esc(r.age_bucket) + '</strong>: <strong style="color:var(--ink);">' + r.cohort_tokens + '/' + r.cohort_total + '</strong> already have a token → <strong style="color:var(--gold);">' + (r.launch_odds * 100).toFixed(1) + '%</strong> smoothed launch odds. ' + thinWarn(r.cohort_tokens, r.cohort_total) + '</div>' +
       '<table class="comps-table">' +
       '<thead><tr><th>Live Comp</th><th>TVL</th><th>Actual FDV</th><th>FDV/TVL</th></tr></thead>' +
       '<tbody>' + compsRows + '</tbody>' +
@@ -628,7 +640,7 @@
       '<div style="display:flex;align-items:center;gap:12px;flex-wrap:wrap;">' +
       '<button type="button" class="close-btn" id="btn-close-detail">← Back to Board (' + DATA.counts.board_rows + ')</button>' +
       '<span class="mono" style="color:var(--gold);font-weight:700;font-size:12px;">TOKEN LAUNCH RADAR</span>' +
-      '<span class="mono dim" style="font-size:11px;">Snapshot ' + esc(DATA.as_of) + ' · v3 LOO ×' + SW.v3.loo.toFixed(2) + ' (v1 ×' + SW.v1.loo.toFixed(2) + ') · 5f ×' + SW.v3.cv5.toFixed(2) + ' · ts ×' + SW.v3.ts.toFixed(2) + ' · R² ' + SW.v3.r2.toFixed(3) + '</span>' +
+      '<span class="mono dim" style="font-size:11px;">Snapshot ' + esc(DATA.as_of) + ' · v3.1 LOO ×' + SW.v3.loo.toFixed(2) + ' (v1 ×' + SW.v1.loo.toFixed(2) + ') · 5f ×' + SW.v3.cv5.toFixed(2) + ' · ts ×' + SW.v3.ts.toFixed(2) + ' · R² ' + SW.v3.r2.toFixed(3) + '</span>' +
       '</div>' +
       econControls() +
       '</div>'

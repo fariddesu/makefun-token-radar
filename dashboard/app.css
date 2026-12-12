@@ -96,7 +96,7 @@ html, body {
 
 .kpi-grid {
   display: grid;
-  grid-template-columns: repeat(6, minmax(0, 1fr));
+  grid-template-columns: repeat(7, minmax(0, 1fr));
   gap: 8px;
   margin-bottom: 10px;
 }
@@ -125,6 +125,7 @@ html, body {
 }
 
 .kpi-val.gold { color: var(--gold); }
+.thin-warn { display: block; color: var(--gold); font-size: 11px; font-weight: 600; }
 .kpi-val.farm { color: var(--farm); }
 
 .kpi-sub {

@@ -95,6 +95,7 @@ process.stdout.write(
     `radar-bot: OOS median miss | 5-fold=x${m.cv_5fold.median_miss} (${m.cv_5fold.within_3x_pct}% <=3x) | LOO=x${m.loo_blind.median_miss} (${m.loo_blind.within_3x_pct}% <=3x, band P10=${m.blind_band_p10}x..P90=${m.blind_band_p90}x) | time-split(${m.time_split.cutoff})=x${m.time_split.median_miss} (${m.time_split.within_3x_pct}% <=3x, n=${m.time_split.n})`,
     `radar-bot: verdicts @ $${m.default_capital_usd}/${Math.round(m.default_airdrop_share * 100)}% -> FARM=${c.verdict_farm}, THIN=${c.verdict_thin}, SKIP=${c.verdict_skip} | best_wl_nph=${radar.best_watchlist_nph ? `${radar.best_watchlist_nph.name} ($${radar.best_watchlist_nph.net_per_hour}/hr)` : 'none'}`,
     `radar-bot: v3 swing | ${m.swing.components.map((k) => `${k.id}=${k.shipped ? 'shipped' : 'fallback'}`).join(' ')} | v1 vs v3 LOO x${m.swing.v1.loo}/x${m.swing.v3.loo} 5f x${m.swing.v1.cv5}/x${m.swing.v3.cv5} ts x${m.swing.v1.ts}/x${m.swing.v3.ts}`,
+    `radar-bot: v3.1 gates (LOO/5f/ts) | ${m.accuracy.trials.map((t) => `${t.id} ${t.loo}/${t.cv5}/${t.ts} ${t.pass === null ? 'ref' : t.pass ? 'PASS' : 'FAIL'}`).join(' | ')} | within2x/3x LOO ${m.accuracy.within.loo_2x}%/${m.accuracy.within.loo_3x}% in-sample ${m.accuracy.within.insample_2x}%/${m.accuracy.within.insample_3x}%`,
     `radar-bot: wrote board.json, data.js, dashboard/ (${dashFiles.length} files), screenshots/ (${shotFiles.length} files)${skipDossier ? ' (dossier skipped)' : ', dossier.json'}`,
   ].join('\n') + '\n',
 );
